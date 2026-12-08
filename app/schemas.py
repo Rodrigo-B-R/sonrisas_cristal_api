@@ -189,15 +189,39 @@ class LoginUser(Out):
 
 
 class LoginOut(Out):
-    token: str
+    """Also the answer of POST /refresh."""
+
+    token: str  # access token: "Authorization: Bearer <token>"
     token_type: str = "bearer"
-    expires_in: int
+    expires_in: int  # seconds the access token lasts
+    refresh_token: str  # only for POST /refresh (and POST /logout); store it safely
+    refresh_expires_in: int
     role: RoleName
     user: LoginUser
 
 
+class RefreshIn(In):
+    refresh_token: Annotated[str, Field(min_length=1, max_length=2048)]
+
+
+class LogoutIn(In):
+    """Optional: send the refresh token too, so it is closed along with the access token."""
+
+    refresh_token: Annotated[str | None, Field(max_length=2048)] = None
+
+
 class PasswordChangeIn(In):
     current_password: Annotated[str, Field(min_length=1, max_length=256)]
+    new_password: Annotated[str, Field(min_length=1, max_length=256)]
+
+
+class PasswordForgotIn(In):
+    username: Annotated[str, Field(min_length=1, max_length=255)]
+
+
+class PasswordResetIn(In):
+    username: Annotated[str, Field(min_length=1, max_length=255)]
+    code: Annotated[str, Field(min_length=1, max_length=32)]
     new_password: Annotated[str, Field(min_length=1, max_length=256)]
 
 

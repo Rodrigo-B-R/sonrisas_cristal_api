@@ -6,7 +6,11 @@ from app.authz import enforcer, is_allowed
 from app.main import app
 from tests.conftest import PASSWORD
 
-PUBLIC = {("/", "GET"), ("/login", "POST"), ("/metrics", "GET")}  # no session needed: not in the policy
+# No session needed: not in the policy
+PUBLIC = {
+    ("/", "GET"), ("/login", "POST"), ("/metrics", "GET"),
+    ("/refresh", "POST"), ("/password/forgot", "POST"), ("/password/reset", "POST"),
+}
 ROLES = ("employee", "manager", "director")
 
 

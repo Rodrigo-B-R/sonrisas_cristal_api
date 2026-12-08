@@ -12,6 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
 from app.access import can_access_daycare, daycare_scope
+from app.config import settings
 from app.constants import MOVEMENT_TO_DB, ROLE_TO_DB
 from app.dependencies import CurrentUser, DbSession, get_current_user
 from app.errors import ApiError
@@ -28,7 +29,7 @@ from app.schemas import (
     TransferIn,
     UserOut,
 )
-from app.security import get_client_ip, hash_password, password_problems, temporary_password
+from app.security import get_client_ip, hash_password, limiter, password_problems, temporary_password
 from app.services.schedules import current_schedule, schedule_load_options
 from app.timeutils import today
 
@@ -260,8 +261,11 @@ def transfer_person(request: Request, user_id: int, body: TransferIn, user: Curr
 
 
 @router.post("/{user_id}/password", response_model=TemporaryPasswordOut)
+@limiter.limit(settings.staff_password_reset_rate_limit)
 def reset_password(request: Request, user_id: int, user: CurrentUser, db: DbSession):
-    """"Forgot your password? Ask your manager." Sets a new temporary password and shows it once."""
+    """"Forgot your password? Ask your manager." Sets a new temporary password and shows it once.
+
+    The person's refresh tokens stop working (their fingerprint of the old password no longer matches)."""
     person = find_person(db, user, user_id)
     _require_can_modify(user, person, "Only a director can reset the password of a manager")
     temporary = temporary_password()

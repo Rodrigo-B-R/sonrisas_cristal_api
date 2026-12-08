@@ -57,8 +57,9 @@ def main() -> int:
         catalogs = client.get("/catalogs", headers=ana).json()
         check("catalogs: roles in English", sorted(r["name"] for r in catalogs["roles"]) == ["director", "employee", "manager"])
         check("catalogs: shifts as HH:MM", [(s["startTime"], s["endTime"]) for s in catalogs["shifts"]] == [("07:00", "15:00"), ("12:00", "20:00")])
-        daycares = client.get("/daycares", headers=ana).json()
+        daycares = client.get("/daycares", headers=director).json()
         check("daycares: 5 with rooms and location", len(daycares) == 5 and all(len(d["rooms"]) == 4 and d["location"] for d in daycares))
+        check("daycares: an employee only sees her own", len(client.get("/daycares", headers=ana).json()) == 1)
         check("manager only sees her daycare", {p["daycare"]["name"] for p in client.get("/staff", headers=marisol).json()} == {"Cumbres"})
         check("staff: 9 people for the director", len(client.get("/staff", headers=director).json()) == 9)
 

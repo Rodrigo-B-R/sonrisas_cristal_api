@@ -3,7 +3,8 @@
 # This file answers "may this ROLE call this route". Which DATA the caller sees (their own
 # daycare, never another one) is decided later, in the queries (app/access.py).
 #
-# Not listed because they do not need a session: GET /, POST /login, GET /metrics (own token).
+# Not listed because they do not need a session: GET /, POST /login, GET /metrics (own token),
+# POST /refresh (own token), POST /password/forgot and POST /password/reset (emailed code).
 
 # "authenticated" is every role: it keeps the routes open to everybody short.
 g, employee, authenticated

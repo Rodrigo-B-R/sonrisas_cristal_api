@@ -1,5 +1,7 @@
 """Passwords, JWT, client IP, and brute-force protection for the login."""
 
+import hashlib
+import hmac
 import secrets
 import threading
 import time
@@ -79,27 +81,52 @@ def temporary_password() -> str:
 
 ALGORITHM = "HS256"  # fixed on purpose: never let the token choose its own algorithm
 
+# Two kinds of token, told apart by the "typ" claim, so one can never be used as the other:
+#   access   short (JWT_EXPIRE_MINUTES, 15 by default). Goes in "Authorization: Bearer" on every request.
+#   refresh  long (REFRESH_TOKEN_EXPIRE_DAYS). Only for POST /refresh, which trades it for a new pair
+#            and closes the old one (rotation). It also carries "pwv", a fingerprint of the password
+#            hash: changing or resetting the password makes every refresh token of that person useless.
+ACCESS = "access"
+REFRESH = "refresh"
+
 
 @dataclass(frozen=True)
 class TokenData:
     user_id: int
     jti: str  # unique id of this token: what POST /logout revokes
     expires_at: datetime
+    password_version: str | None = None  # only refresh tokens carry it
+
+
+def password_version(password_hash: str) -> str:
+    """Short fingerprint of the password hash. It reveals nothing (HMAC with the server secret)."""
+    return hmac.new(settings.jwt_secret.encode(), password_hash.encode(), hashlib.sha256).hexdigest()[:16]
+
+
+def _encode(user_id: int, kind: str, lifetime: timedelta, **extra) -> str:
+    now = datetime.now(timezone.utc)
+    payload = {"sub": str(user_id), "typ": kind, "jti": uuid.uuid4().hex, "iat": now, "exp": now + lifetime, **extra}
+    return jwt.encode(payload, settings.jwt_secret, algorithm=ALGORITHM)
 
 
 def create_access_token(user_id: int) -> tuple[str, int]:
     """Returns the token and the seconds it lasts."""
-    now = datetime.now(timezone.utc)
     lifetime = timedelta(minutes=settings.jwt_expire_minutes)
-    payload = {"sub": str(user_id), "jti": uuid.uuid4().hex, "iat": now, "exp": now + lifetime}
-    return jwt.encode(payload, settings.jwt_secret, algorithm=ALGORITHM), int(lifetime.total_seconds())
+    return _encode(user_id, ACCESS, lifetime), int(lifetime.total_seconds())
 
 
-def read_access_token(token: str) -> TokenData:
-    """Returns what the token says, or raises jwt.PyJWTError."""
+def create_refresh_token(user_id: int, password_hash: str) -> tuple[str, int]:
+    """Returns the refresh token and the seconds it lasts."""
+    lifetime = timedelta(days=settings.refresh_token_expire_days)
+    return _encode(user_id, REFRESH, lifetime, pwv=password_version(password_hash)), int(lifetime.total_seconds())
+
+
+def _read(token: str, kind: str) -> TokenData:
     payload = jwt.decode(
-        token, settings.jwt_secret, algorithms=[ALGORITHM], options={"require": ["exp", "sub", "jti"]}
+        token, settings.jwt_secret, algorithms=[ALGORITHM], options={"require": ["exp", "iat", "sub", "jti", "typ"]}
     )
+    if payload["typ"] != kind:
+        raise jwt.InvalidTokenError("Wrong kind of token")
     jti = payload["jti"]
     try:
         user_id = int(payload["sub"])
@@ -107,7 +134,25 @@ def read_access_token(token: str) -> TokenData:
         raise jwt.InvalidTokenError("Invalid subject") from error
     if not isinstance(jti, str) or not jti:
         raise jwt.InvalidTokenError("Invalid token id")
-    return TokenData(user_id=user_id, jti=jti, expires_at=datetime.fromtimestamp(payload["exp"], timezone.utc))
+    version = payload.get("pwv")
+    if kind == REFRESH and (not isinstance(version, str) or not version):
+        raise jwt.InvalidTokenError("Missing password version")
+    return TokenData(
+        user_id=user_id,
+        jti=jti,
+        expires_at=datetime.fromtimestamp(payload["exp"], timezone.utc),
+        password_version=version,
+    )
+
+
+def read_access_token(token: str) -> TokenData:
+    """Returns what the access token says, or raises jwt.PyJWTError (also for a refresh token)."""
+    return _read(token, ACCESS)
+
+
+def read_refresh_token(token: str) -> TokenData:
+    """Returns what the refresh token says, or raises jwt.PyJWTError (also for an access token)."""
+    return _read(token, REFRESH)
 
 
 class TokenDenylist:
@@ -125,12 +170,29 @@ class TokenDenylist:
         self._revoked: dict[str, float] = {}
         self._lock = threading.Lock()
 
+    def _add(self, jti: str, expires_at: datetime) -> None:
+        """Call with the lock held."""
+        if len(self._revoked) >= self.PURGE_AT:
+            now = time.time()
+            self._revoked = {key: until for key, until in self._revoked.items() if until > now}
+        self._revoked[jti] = expires_at.timestamp()
+
     def revoke(self, jti: str, expires_at: datetime) -> None:
         with self._lock:
-            if len(self._revoked) >= self.PURGE_AT:
-                now = time.time()
-                self._revoked = {key: until for key, until in self._revoked.items() if until > now}
-            self._revoked[jti] = expires_at.timestamp()
+            self._add(jti, expires_at)
+
+    def revoke_once(self, jti: str, expires_at: datetime) -> bool:
+        """Revokes and returns True, or returns False if it was already revoked.
+
+        Checking and revoking in one step means two requests with the same refresh token
+        cannot both get a new pair.
+        """
+        with self._lock:
+            until = self._revoked.get(jti)
+            if until is not None and until > time.time():
+                return False
+            self._add(jti, expires_at)
+            return True
 
     def is_revoked(self, jti: str) -> bool:
         with self._lock:
@@ -268,3 +330,73 @@ password_guard = LoginGuard(
     window_seconds=settings.login_lockout_minutes * 60,
     lockout_seconds=settings.login_lockout_minutes * 60,
 )
+
+
+# ── Codes for a forgotten password ───────────────────────────────────
+
+
+def reset_code() -> str:
+    """8 characters that are easy to type from an email (no 0/O, 1/l/I): about 10^13 options."""
+    letters = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+    return "".join(secrets.choice(letters) for _ in range(8))
+
+
+def _digest(code: str) -> str:
+    return hashlib.sha256(code.strip().upper().encode()).hexdigest()
+
+
+@dataclass
+class _ResetCode:
+    digest: str  # only the hash is kept, never the code itself
+    expires_at: float
+    attempts_left: int
+
+
+class ResetCodes:
+    """The pending "forgot password" codes, one per user: a new code replaces the previous one.
+
+    A code works once, for a few minutes, and is thrown away after a few wrong tries, so it cannot
+    be guessed. It lives in memory (like the denylist): a restart forgets the pending codes, and the
+    person only has to ask for a new one.
+    """
+
+    MAX_ENTRIES = 10_000
+
+    def __init__(self, minutes: int, max_attempts: int):
+        self.lifetime = minutes * 60
+        self.max_attempts = max_attempts
+        self._codes: dict[int, _ResetCode] = {}
+        self._lock = threading.Lock()
+
+    def issue(self, user_id: int) -> str:
+        code = reset_code()
+        now = time.monotonic()
+        with self._lock:
+            if len(self._codes) >= self.MAX_ENTRIES:
+                self._codes = {key: item for key, item in self._codes.items() if item.expires_at > now}
+            self._codes[user_id] = _ResetCode(_digest(code), now + self.lifetime, self.max_attempts)
+        return code
+
+    def use(self, user_id: int, code: str) -> bool:
+        """True (and the code is spent) if it is the right one and still valid."""
+        with self._lock:
+            item = self._codes.get(user_id)
+            if item is None:
+                return False
+            if item.expires_at <= time.monotonic():
+                del self._codes[user_id]
+                return False
+            if hmac.compare_digest(item.digest, _digest(code)):
+                del self._codes[user_id]
+                return True
+            item.attempts_left -= 1
+            if item.attempts_left <= 0:
+                del self._codes[user_id]
+            return False
+
+    def forget(self, user_id: int) -> None:
+        with self._lock:
+            self._codes.pop(user_id, None)
+
+
+reset_codes = ResetCodes(settings.password_reset_code_minutes, settings.password_reset_max_attempts)

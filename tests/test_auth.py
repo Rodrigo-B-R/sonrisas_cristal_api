@@ -14,9 +14,9 @@ from app.security import TokenDenylist, limiter, login_guard, password_guard
 from tests.conftest import PASSWORD
 
 
-def token_for(user_id, algorithm="HS256", expires_in=3600, secret=None, **extra):
+def token_for(user_id, algorithm="HS256", expires_in=3600, secret=None, typ="access", **extra):
     now = datetime.now(timezone.utc)
-    payload = {"sub": str(user_id), "jti": uuid.uuid4().hex, "iat": now, "exp": now + timedelta(seconds=expires_in), **extra}
+    payload = {"sub": str(user_id), "typ": typ, "jti": uuid.uuid4().hex, "iat": now, "exp": now + timedelta(seconds=expires_in), **extra}
     return jwt.encode(payload, secret or settings.jwt_secret, algorithm=algorithm)
 
 
@@ -33,7 +33,8 @@ def test_login_returns_token_and_english_role(client):
     body = response.json()
     assert body["role"] == "manager"
     assert body["tokenType"] == "bearer"
-    assert body["expiresIn"] == 3600
+    assert body["expiresIn"] == 15 * 60  # short access token
+    assert body["refreshToken"] and body["refreshExpiresIn"] == 7 * 24 * 3600
     assert body["user"]["name"] == "Manager A"
 
 
